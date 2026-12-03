@@ -1,7 +1,7 @@
 """核对互认双方的权源、历史决定及重测关系。"""
 
 from . import identity
-from .assessment import recognition, statements
+from .assessment import alignment, recognition, statements
 from .intake import runs
 from .values import canonical, hash_of, mac, parse, same
 
@@ -53,6 +53,14 @@ def final(db, row, result, key):
     elif chosen or not row["reason"]:
         yield problem(code, "recognition_reason")
     expected = recognition.receipt(row, row["decided"], row["reviewer"], row["status"], chosen, row["reason"])
+    if accepted and actual.get("conversions") != expected["conversions"]:
+        yield problem(code, "recognition_conversions")
+    for item in actual.get("conversions", []):
+        found = alignment.lookup(db, item["alignment"])
+        # 只核对批准当时确实成立；后来撤回由当前适用性单独报告。
+        if (not found or found["status"] != "approve" or found["decided"] >= found["expires"]
+                or not row["created"] <= found["decided"] <= row["decided"]):
+            yield problem(code, "recognition_conversion_source")
     if not same(mac(key, expected, "recognition"), row["proof"]) or canonical(expected) != row["receipt"]:
         yield problem(code, "recognition_signature")
 

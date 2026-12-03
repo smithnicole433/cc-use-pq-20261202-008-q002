@@ -1,10 +1,10 @@
 """校验采端握手摘要，封装经认证的序段和结束标记。"""
 
-from ..assessment.profiles import VALUES
+from ..assessment.profiles import CONTROLS, VALUES
 from ..values import digest, hash_of, ident, mac, number, option, same, shape, stop
 
 MAX_SEQUENCE = 64
-FIELDS = {"version", "cipher", "peer-trust", "service-name", "application", "resumption"}
+FIELDS = CONTROLS
 
 
 def observation(raw):

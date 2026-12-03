@@ -62,7 +62,8 @@ def commands_for_ledger(ops):
         if name in {"apply", "import"}:
             use.add_argument("--output", type=Path)
     verify = choices.add_parser("verify")
-    verify.add_argument("category", choices=("statement", "recognition", "dossier", "index", "history", "incident"))
+    verify.add_argument("category", choices=("statement", "recognition", "dossier", "index", "history",
+                                            "incident", "alignment"))
     verify.add_argument("document", type=Path)
     for name in ("backup", "verify-backup", "certify-backup"):
         snap = choices.add_parser(name)
@@ -109,8 +110,8 @@ def do_admin(args):
 def execute(args):
     action = args.action
     if action == "demo":
-        from .demo import demonstration
-        return demonstration()
+        from .demo import demonstration, granularity
+        return demonstration() | {"granularity": granularity()}
     if action == "initialise":
         store = Store(args.database)
         store.initialise()

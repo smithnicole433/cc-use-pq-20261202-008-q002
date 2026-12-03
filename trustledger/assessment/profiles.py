@@ -3,23 +3,43 @@
 from ..identity import need
 from ..values import canonical, hash_of, ident, number, option, page, parse, shape, stop, text, unique, unavailable, vector
 
-CONTROLS = {"version", "cipher", "peer-trust", "service-name", "application", "resumption"}
+CONTROLS = {"version", "cipher", "peer-trust", "chain", "service-name", "application", "resumption"}
 VALUES = {
     "version": {"tls12", "tls13"},
     "cipher": {"tls-aes128-gcm", "tls-aes256-gcm", "tls-chacha20", "tls-ecdhe-rsa-aes128"},
     "peer-trust": {"verified", "unverified", "not-checked"},
+    "chain": {"verified", "unverified", "not-checked"},
     "service-name": {"matched", "unmatched", "not-checked"},
     "application": {"h2", "h3", "http11", "none"},
     "resumption": {"fresh", "resumed"},
 }
+# 只有对端校验可以从笼统结果细分为证书链与服务名称两项独立观察。
+DECOMPOSABLE = {"peer-trust": {"chain", "service-name"}}
+
+
+def requirement(raw):
+    shape(raw, ("field", "values"))
+    field = option(raw["field"], CONTROLS, "观察字段")
+    accepted = sorted(unique([option(value, VALUES[field], "允许值") for value in vector(raw["values"], 8)]))
+    return {"field": field, "values": accepted}
 
 
 def control(raw):
-    shape(raw, ("code", "field", "values"))
+    shape(raw, ("code", "field", "values"), ("requires",))
     code = ident(raw["code"], "控制项")
     field = option(raw["field"], CONTROLS, "安全字段")
     accepted = sorted(unique([option(value, VALUES[field], "允许值") for value in vector(raw["values"], 8)]))
-    return {"code": code, "field": field, "values": accepted}
+    if "requires" in raw:
+        requested = [requirement(entry) for entry in vector(raw["requires"], 8)]
+        used = [entry["field"] for entry in requested]
+        unique(used)
+        permitted = {field} | DECOMPOSABLE.get(field, set())
+        if not set(used) <= permitted:
+            stop("evidence", "所需观察与该项目允许的证据粒度不符")
+        required = sorted(requested, key=lambda item: item["field"])
+    else:
+        required = [{"field": field, "values": accepted}]
+    return {"code": code, "field": field, "values": accepted, "requires": required}
 
 
 def scenario(raw, controls):

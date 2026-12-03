@@ -1,7 +1,7 @@
 """从原签章序段重算证据并与冻结的运行和结论比对。"""
 
 from . import continuity, evidence_chain, identity
-from .assessment import evaluate, investigation, profiles, statements
+from .assessment import alignment, evaluate, investigation, profiles, statements
 from .intake import messages, runs
 from .values import Fault, ZERO, canonical, hash_of, mac, parse, same
 
@@ -21,7 +21,8 @@ def inspect(db, audit):
     if sqlite_ok and references:
         crosscheck = (evidence_chain.stored(db),) if activity["valid"] else ()
         for group in (registered(db), frozen_profiles(db), indexed_runs(db), signed(db, audit.key),
-                      continuity.decisions(db, audit.key), continuity.replacements(db), investigation.checked(db, audit.key), alternatives(db)) + crosscheck:
+                      checked_measures(db), alignments(db, audit.key), continuity.decisions(db, audit.key),
+                      continuity.replacements(db), investigation.checked(db, audit.key), alternatives(db)) + crosscheck:
             try:
                 for item in group:
                     if len(findings) >= 80:
@@ -153,6 +154,64 @@ def signed(db, key):
             person = identity.peer(db, removed["reviewer"])
             if removed["at"] < row["signed_at"] or person["role"] != "auditor" or person["lab"] != row["lab"]:
                 yield finding("statement", row["run"], "withdrawal")
+
+
+def checked_measures(db):
+    """结论内的每项结果都能重建，且与签章结论一致。"""
+    for row in db.execute("SELECT * FROM attestations ORDER BY sequence"):
+        payload = parse(row["payload"])
+        entries = {(item["case"], item["control"]) for item in payload["checks"]}
+        stored = {(item["case_name"], item["control"]) for item in statements.measures(db, row["run"])}
+        if entries != stored:
+            yield finding("statement", row["run"], "measures")
+
+
+def alignments(db, key):
+    for row in db.execute("SELECT * FROM alignments ORDER BY code"):
+        try:
+            for item in _alignment(db, row, key):
+                yield item
+        except (Fault, TypeError, KeyError, ValueError) as error:
+            yield finding("alignment", row["code"], "invalid_payload", detail=type(error).__name__)
+
+
+def _alignment(db, row, key):
+    code = row["code"]
+    own, partner = profiles.by_code(db, row["own_profile"]), profiles.by_code(db, row["partner_profile"])
+    proposer, reviewer = identity.peer(db, row["proposer"]), identity.peer(db, row["reviewer"]) if row["reviewer"] else None
+    if (not own or not partner or own["digest"] != row["own_digest"] or partner["digest"] != row["partner_digest"]
+            or own["owner"] != row["from_lab"] or partner["owner"] != row["to_lab"]
+            or own["family"] != partner["family"] or proposer["lab"] != row["from_lab"]
+            or proposer["role"] != "auditor" or not row["created"] < row["expires"]):
+        yield finding("alignment", code, "source")
+    own_rule, partner_rule, _, _ = alignment.rule_pair(own, partner, row["case_name"],
+                                                      row["own_control"], row["partner_control"])
+    if hash_of(own_rule) != row["own_rule"] or hash_of(partner_rule) != row["partner_rule"]:
+        yield finding("alignment", code, "rule")
+        return
+    entries = parse(row["mapping"])
+    try:
+        alignment.sound(own_rule, partner_rule, entries)
+    except Fault:
+        yield finding("alignment", code, "mapping")
+    if row["status"] == "offered":
+        if any(row[field] is not None for field in ("reviewer", "decided", "reason", "receipt", "proof")):
+            yield finding("alignment", code, "incomplete")
+        return
+    if row["status"] not in {"approve", "decline"}:
+        yield finding("alignment", code, "state")
+        return
+    if (not reviewer or reviewer["lab"] != row["to_lab"] or reviewer["role"] != "auditor"
+            or not row["created"] <= row["decided"] < row["expires"]
+            or row["receipt"] != canonical(alignment.approval(row, row["decided"], row["reviewer"],
+                                                              row["status"], row["reason"]))
+            or not same(mac(key, parse(row["receipt"]), "alignment"), row["proof"])):
+        yield finding("alignment", code, "approval")
+    if row["withdrawn"] is not None:
+        who = identity.peer(db, row["withdrawn_by"])
+        if (not who or who["lab"] not in {row["from_lab"], row["to_lab"]} or who["role"] != "auditor"
+                or row["withdrawn"] < row["created"] or not row["withdrawal_reason"]):
+            yield finding("alignment", code, "withdrawal")
 
 
 def alternatives(db):

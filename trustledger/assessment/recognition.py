@@ -1,11 +1,10 @@
 """把两家机构对同一组可比结论的认可固化为可核验的办理。"""
 
 from ..identity import need
-from ..intake import runs
 from ..values import (
     canonical, digest, hash_of, ident, mac, number, option, page, parse, same, shape, stop, text, unavailable,
 )
-from . import comparison, statements
+from . import alignment, comparison, statements
 
 MAX_DECISION_WINDOW = 7 * 86_400
 
@@ -26,8 +25,14 @@ def participants(record, person):
     return record
 
 
-def just_comparable(result):
-    return any(row["state"] in {"agreed", "different_outcome"} for row in result["checks"])
+def left_side(results, item):
+    return {"case": item["case"], "control": item["left_control"],
+            "profile_digest": results["left"]["profile_digest"], "rule": item["left_rule"]}
+
+
+def right_side(results, item):
+    return {"case": item["case"], "control": item["right_control"],
+            "profile_digest": results["right"]["profile_digest"], "rule": item["right_rule"]}
 
 
 def offer(db, person, at, raw, audit):
@@ -41,8 +46,10 @@ def offer(db, person, at, raw, audit):
     right, error_b = statements.external(db, audit.key, raw["partner"])
     if error_a or error_b or left["lab"] != person.lab or left["lab"] == right["lab"]:
         stop("proof_scope", "只能提交本实验室和独立实验室共享的结论")
-    results = comparison.resolve(db, {"left": raw["own"], "right": raw["partner"]}, audit.key)
-    if not results["eligible"] or not just_comparable(results):
+    results = comparison.resolve(db, {"left": raw["own"], "right": raw["partner"]}, audit.key, at=at)
+    if not results["eligible"]:
+        stop("comparable", "没有仍可互认的共同结论")
+    if not checkset(results):
         stop("comparable", "没有仍可互认的共同结论")
     fingerprint = hash_of(results)
     db.execute(
@@ -58,13 +65,14 @@ def offer(db, person, at, raw, audit):
 
 
 def checkset(results):
-    return {(x["case"], x["control"]): x for x in results["checks"] if x["state"] == "agreed"}
+    """双方一致结果；若某项由粒度转换支撑，则记下所依据的批准编号。"""
+    return {(x["case"], x["control"]): x for x in results["checks"]
+            if x["state"] == "agreed"}
 
 
-def select(raw, results):
+def select(raw, results, accepted):
     if not isinstance(raw, list) or not 1 <= len(raw) <= 24 * 24:
         stop("recognition_set", "应选至少一项双方结果一致的控制")
-    accepted = checkset(results)
     found = set()
     for item in raw:
         shape(item, ("case", "control"))
@@ -96,7 +104,11 @@ def decide(db, person, at, raw, audit):
         if withdrawn_sources(db, row):
             stop("source_withdrawn", "至少一方已撤回，不能完成当前办理")
         selected = parse(row["comparison"])
-        chosen, message = select(raw["scope"], selected), None
+        accepted = checkset(selected)
+        for item in accepted.values():
+            if "via_alignment" in item and alignment.state(alignment.lookup(db, item["via_alignment"]), at) != "approved":
+                stop("alignment_withdrawn", "所依据的证据粒度批准已不再有效")
+        chosen, message = select(raw["scope"], selected, accepted), None
     document = receipt(row, at, person.code, action, chosen, message)
     proof = mac(audit.key, document, "recognition")
     db.execute(
@@ -113,11 +125,29 @@ def receipt(row, at, reviewer, action, scope, message):
     return {"format": 1, "recognition": row["code"], "decision": action,
             "from_lab": row["from_lab"], "to_lab": row["to_lab"], "reviewer": reviewer,
             "left": row["left_run"], "right": row["right_run"], "comparison": row["comparison_hash"],
-            "scope": scope, "at": at, "reason": message}
+            "scope": scope, "conversions": conversions(scope), "at": at, "reason": message}
+
+
+def conversions(scope):
+    return [{"case": item["case"], "control": item["control"], "alignment": item["via_alignment"]}
+            for item in scope if "via_alignment" in item]
 
 
 def withdrawn_sources(db, row):
     return [code for code in (row["left_run"], row["right_run"]) if statements.withdrawal(db, code)]
+
+
+def retired_alignments(db, row, at):
+    """互认所依据、但后来因语义差异撤回或到期的粒度批准。"""
+    if not row["receipt"]:
+        return []
+    document = parse(row["receipt"])
+    return [item["alignment"] for item in document.get("conversions", [])
+            if alignment.state(alignment.lookup(db, item["alignment"]), at) != "approved"]
+
+
+def revokes(db, row, at):
+    return bool(withdrawn_sources(db, row) or retired_alignments(db, row, at))
 
 
 def describe(db, row, at):
@@ -125,6 +155,8 @@ def describe(db, row, at):
                                               "left_run", "right_run", "comparison_hash")}
     approval = {"receipt": parse(row["receipt"]), "signature": row["proof"]} if row["receipt"] else None
     return selected | {"state": applicable(row, at), "withdrawn_sources": withdrawn_sources(db, row),
+                       "retired_alignments": retired_alignments(db, row, at),
+                       "revoked": revokes(db, row, at),
                        "comparison": parse(row["comparison"]), "signed": approval}
 
 
@@ -149,7 +181,7 @@ def list_items(db, person, at, raw, audit):
     rows = db.execute(f"SELECT * FROM recognitions WHERE {condition} AND code>? ORDER BY code LIMIT ?",
                       (*args, after, size + 1)).fetchall()
     return {"items": [{"code": row["code"], "left": row["left_run"], "right": row["right_run"],
-                       "state": applicable(row, at), "eligible": not withdrawn_sources(db, row)} for row in rows[:size]],
+                       "state": applicable(row, at), "eligible": not revokes(db, row, at)} for row in rows[:size]],
             "next": rows[size - 1]["code"] if len(rows) > size else None}
 
 
@@ -161,7 +193,10 @@ def verify(db, key, raw):
     row = lookup(db, data["recognition"])
     if not row or row["receipt"] != canonical(data) or row["proof"] != raw["signature"]:
         return {"valid": False, "reason": "not_recorded"}
-    stale = withdrawn_sources(db, row)
+    stale = withdrawn_sources(db, row) if row["status"] == "accept" else []
+    retired = retired_alignments(db, row, data["at"]) if row["status"] == "accept" else []
     return {"valid": True, "recognition": row["code"], "decision": row["status"],
-            "eligible": not stale and row["status"] == "accept", "withdrawn_sources": stale,
-            "scope_size": len(data["scope"])}
+            "eligible": row["status"] == "accept" and not stale and not retired,
+            "withdrawn_sources": stale, "retired_alignments": retired,
+            "scope_size": len(data["scope"]),
+            "scope": [{"case": item["case"], "control": item["control"]} for item in data["scope"]]}

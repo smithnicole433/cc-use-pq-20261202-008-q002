@@ -31,6 +31,23 @@ def verdicts(doc, findings):
     return values
 
 
+def measures(db, run):
+    """结论签章时登记的可比粒度，便于按口径版本与规则定位对照范围。"""
+    return db.execute(
+        "SELECT profile_digest,case_name,control,rule,state,reason FROM checks WHERE run=? ORDER BY case_name,control",
+        (run,),
+    ).fetchall()
+
+
+def store_checks(db, run, run_row, measures):
+    if db.execute("SELECT 1 FROM checks WHERE run=? LIMIT 1", (run,)).fetchone():
+        return
+    for item in measures:
+        db.execute("INSERT INTO checks VALUES(?,?,?,?,?,?,?)",
+                   (run, item["case"], item["control"], run_row["profile_digest"], item["rule"],
+                    item["state"], item["reason"]))
+
+
 def payload(db, run, reviewer, number, at):
     doc = runs.profile_document(db, run)
     entries = evaluate.frozen_items(db, run["code"])
@@ -61,6 +78,7 @@ def issue(db, person, at, raw, audit):
     proof = mac(audit.key, value, "statement")
     db.execute("INSERT INTO attestations VALUES(?,?,?,?,?,?,?)",
                (row["code"], row["lab"], person.code, number, at, canonical(value), proof))
+    store_checks(db, row["code"], row, value["checks"])
     audit.record(db, at, row["lab"], person.code, "statement_signed", row["code"],
                  {"sequence": number, "summary": value["summary"], "findings": expected})
     return pull(row_for(db, row["code"]))

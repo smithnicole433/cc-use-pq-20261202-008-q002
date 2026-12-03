@@ -1,6 +1,7 @@
 """离线送审账本和证据读取事务。"""
 
 from contextlib import contextmanager
+import json
 from pathlib import Path
 import os
 import sqlite3
@@ -71,6 +72,26 @@ CREATE TABLE recognitions(
 );
 CREATE INDEX recognitions_from ON recognitions(from_lab,code);
 CREATE INDEX recognitions_to ON recognitions(to_lab,code);
+CREATE TABLE checks(
+ run TEXT NOT NULL REFERENCES attestations(run), case_name TEXT NOT NULL, control TEXT NOT NULL,
+ profile_digest TEXT NOT NULL, rule TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
+ PRIMARY KEY(run,case_name,control)
+);
+CREATE INDEX checks_lookup ON checks(case_name,control);
+CREATE TABLE alignments(
+ code TEXT PRIMARY KEY, proposer TEXT NOT NULL REFERENCES principals(code), from_lab TEXT NOT NULL REFERENCES labs(code),
+ to_lab TEXT NOT NULL REFERENCES labs(code), own_profile TEXT NOT NULL REFERENCES profiles(code),
+ own_digest TEXT NOT NULL, partner_profile TEXT NOT NULL REFERENCES profiles(code),
+ partner_digest TEXT NOT NULL, family TEXT NOT NULL, case_name TEXT NOT NULL, own_control TEXT NOT NULL,
+ partner_control TEXT NOT NULL, own_rule TEXT NOT NULL, partner_rule TEXT NOT NULL, fine_side TEXT NOT NULL,
+ mapping BLOB NOT NULL, needed_by BLOB NOT NULL, basis TEXT NOT NULL, created INTEGER NOT NULL,
+ expires INTEGER NOT NULL,
+ status TEXT NOT NULL, reviewer TEXT REFERENCES principals(code), decided INTEGER, reason TEXT,
+ receipt BLOB, proof TEXT, withdrawn INTEGER, withdrawn_by TEXT REFERENCES principals(code),
+ withdrawal_reason TEXT
+);
+CREATE INDEX alignments_from ON alignments(from_lab,code);
+CREATE INDEX alignments_to ON alignments(to_lab,code);
 CREATE TABLE reruns(
  original TEXT PRIMARY KEY REFERENCES runs(code), replacement TEXT NOT NULL UNIQUE REFERENCES runs(code),
  operator TEXT NOT NULL REFERENCES principals(code), at INTEGER NOT NULL, reason TEXT NOT NULL
@@ -119,7 +140,31 @@ CREATE TRIGGER immutable_findings_before_delete BEFORE DELETE ON findings
 BEGIN SELECT RAISE(ABORT,'frozen finding'); END;
 """
 
-VERSION = 1
+VERSION = 2
+
+# 从 1 升到 2：新增结论粒度索引与证据范围批准，并从既有签章结论重建粒度索引。
+UPGRADE_1 = """
+CREATE TABLE checks(
+ run TEXT NOT NULL REFERENCES attestations(run), case_name TEXT NOT NULL, control TEXT NOT NULL,
+ profile_digest TEXT NOT NULL, rule TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL,
+ PRIMARY KEY(run,case_name,control)
+);
+CREATE INDEX checks_lookup ON checks(case_name,control);
+CREATE TABLE alignments(
+ code TEXT PRIMARY KEY, proposer TEXT NOT NULL REFERENCES principals(code), from_lab TEXT NOT NULL REFERENCES labs(code),
+ to_lab TEXT NOT NULL REFERENCES labs(code), own_profile TEXT NOT NULL REFERENCES profiles(code),
+ own_digest TEXT NOT NULL, partner_profile TEXT NOT NULL REFERENCES profiles(code),
+ partner_digest TEXT NOT NULL, family TEXT NOT NULL, case_name TEXT NOT NULL, own_control TEXT NOT NULL,
+ partner_control TEXT NOT NULL, own_rule TEXT NOT NULL, partner_rule TEXT NOT NULL, fine_side TEXT NOT NULL,
+ mapping BLOB NOT NULL, needed_by BLOB NOT NULL, basis TEXT NOT NULL, created INTEGER NOT NULL,
+ expires INTEGER NOT NULL,
+ status TEXT NOT NULL, reviewer TEXT REFERENCES principals(code), decided INTEGER, reason TEXT,
+ receipt BLOB, proof TEXT, withdrawn INTEGER, withdrawn_by TEXT REFERENCES principals(code),
+ withdrawal_reason TEXT
+);
+CREATE INDEX alignments_from ON alignments(from_lab,code);
+CREATE INDEX alignments_to ON alignments(to_lab,code);
+"""
 
 
 class Store:
@@ -149,8 +194,11 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, VERSION}:
+            if version not in {0, 1, VERSION}:
                 stop("storage", "数据库版本不受支持")
+            if version == 1:
+                upgrade_checks(db)
+                version = VERSION
             if version == 0:
                 statement = ""
                 for line in SCHEMA.splitlines(keepends=True):
@@ -182,6 +230,20 @@ class Store:
             raise
         finally:
             db.close()
+
+
+def upgrade_checks(db):
+    """把 1 版账本升到 2 版，并从既有签章结论重建粒度索引。"""
+    for statement in UPGRADE_1.split(";"):
+        if sqlite3.complete_statement(statement + ";"):
+            db.execute(statement + ";")
+    for row in db.execute("SELECT run,payload FROM attestations ORDER BY sequence"):
+        payload = json.loads(row["payload"])
+        for item in payload["checks"]:
+            db.execute("INSERT OR IGNORE INTO checks VALUES(?,?,?,?,?,?,?)",
+                       (row["run"], item["case"], item["control"], payload["profile_digest"],
+                        item["rule"], item["state"], item["reason"]))
+    db.execute(f"PRAGMA user_version={VERSION}")
 
 
 @contextmanager

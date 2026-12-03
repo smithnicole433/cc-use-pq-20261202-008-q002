@@ -8,7 +8,7 @@ from ..values import Fault, canonical, hash_of, parse, shape, stop
 from . import profiles
 
 CLOCK_SKEW = 3
-CLIENT_ONLY = {"peer-trust", "service-name"}
+CLIENT_ONLY = {"peer-trust", "chain", "service-name"}
 
 
 def linked(client, server):
@@ -21,20 +21,44 @@ def linked(client, server):
     return "paired"
 
 
-def evaluated(rule, alignment, left, right):
-    field = rule["field"]
+def required(rule):
+    return rule.get("requires") or [{"field": rule["field"], "values": rule["values"]}]
+
+
+def observed(field, left, right):
     care = [left.get(field)] if field in CLIENT_ONLY else [left.get(field), right.get(field)]
+    if None in care:
+        return None, "missing"
+    if len(set(care)) != 1:
+        return None, "conflicting"
+    return care[0], None
+
+
+def evaluated(rule, alignment, left, right):
+    obligations = required(rule)
+    facts = {item["field"]: observed(item["field"], left, right) for item in obligations}
+    seen = {field: value for field, (value, _) in facts.items()}
     if alignment != "paired":
-        status, why, seen = "undetermined", alignment, None
-    elif None in care:
-        status, why, seen = "undetermined", "missing_fact", None
-    elif len(set(care)) != 1:
-        status, why, seen = "undetermined", "conflicting_fact", None
-    elif care[0] not in rule["values"]:
-        status, why, seen = "fail", "outside_profile", care[0]
+        status, why = "undetermined", alignment
+    elif any(problem == "missing" for _, problem in facts.values()):
+        status, why = "undetermined", "missing_observation"
+    elif any(problem == "conflicting" for _, problem in facts.values()):
+        status, why = "undetermined", "conflicting_fact"
     else:
-        status, why, seen = "pass", "confirmed", care[0]
-    return {"control": rule["code"], "state": status, "reason": why, "value": seen}
+        outside = [(item["field"], seen[item["field"]]) for item in obligations
+                   if seen[item["field"]] not in item["values"]]
+        if outside:
+            status, why = "fail", "outside_profile"
+        else:
+            status, why = "pass", "confirmed"
+    decision = {"control": rule["code"], "state": status, "reason": why,
+                "value": seen[obligations[0]["field"]] if len(obligations) == 1 else None,
+                "observations": [{"field": item["field"], "value": seen[item["field"]]} for item in obligations]}
+    if why == "missing_observation":
+        decision["missing"] = sorted(field for field, (value, problem) in facts.items() if problem == "missing")
+    elif why == "conflicting_fact":
+        decision["conflicting"] = sorted(field for field, (value, problem) in facts.items() if problem == "conflicting")
+    return decision
 
 
 def attachment(db, code):
